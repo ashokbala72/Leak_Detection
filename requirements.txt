@@ -1,0 +1,6 @@
+streamlit>=1.30
+pandas>=2.0
+numpy>=1.26
+python-dotenv>=1.0
+openai>=1.0,<2
+streamlit-autorefresh>=1.0
