@@ -1,9 +1,5 @@
-# Leak_Detection_GenAI_FIXED.py
-# Streamlit app for UK Water Leak Detection (SIMULATED DATA)
-# Fixes: syntax errors from previous upload, robust Technician Advisory that
-#  - returns advice for EVERY work order
-#  - selects best_technician_id and maps technician_name
-#  - uses .env-driven OpenAI settings
+# Leak_Detection_GenAI_AZURE.py
+# Streamlit app for UK Water Leak Detection (SIMULATED DATA) with Azure OpenAI
 
 import io
 import zipfile
@@ -15,16 +11,23 @@ from datetime import datetime, timedelta
 import numpy as np
 import pandas as pd
 import streamlit as st
-
 from dotenv import load_dotenv
+
 load_dotenv(override=True)
 
-try:
-    from openai import OpenAI
-except Exception:
-    OpenAI = None
+# -----------------------------
+# Azure OpenAI client
+# -----------------------------
+from openai import AzureOpenAI
 
-# Optional auto-refresh helper (pip install streamlit-autorefresh)
+client = AzureOpenAI(
+    api_key=os.getenv("AZURE_OPENAI_API_KEY"),
+    api_version=os.getenv("AZURE_OPENAI_API_VERSION", "2024-12-01-preview"),
+    azure_endpoint=os.getenv("AZURE_OPENAI_ENDPOINT"),
+)
+DEPLOYMENT_NAME = os.getenv("AZURE_OPENAI_DEPLOYMENT_NAME", "gpt-4o-raj")
+
+# Optional auto-refresh helper
 try:
     from streamlit_autorefresh import st_autorefresh  # type: ignore
 except Exception:
@@ -43,15 +46,14 @@ st.markdown(
     f"""
     <style>
     .kpi-card {{ border-radius: 16px; padding: 16px; background: #0b1220; color: #d1e9ff; border: 1px solid #19223a; }}
-    .kpi-label {{ font-size: 12px; color: {MUTED}; text-transform: uppercase; letter-spacing: .08em; }}
-    .kpi-value {{ font-size: 28px; font-weight: 700; }}
-    .good {{ color: #34d399; }}
-    .bad {{ color: #f87171; }}
     .hero {{ border-radius: 20px; padding: 18px; background: linear-gradient(135deg, {PRIMARY} 0%, {ACCENT} 100%); color: white; }}
     .hero h1 {{ margin:0; font-size: 28px; }}
     .hero p {{ margin:6px 0 0 0; opacity:0.95; }}
     .footer-note {{ color: {MUTED}; font-size: 12px; margin-top: 8px; }}
     .stTabs [data-baseweb="tab"] {{ font-size: 15px; }}
+    .big-number {{ font-size: 36px; font-weight: bold; }}
+    .pill-ok {{ background:#34d399; padding:2px 6px; border-radius:6px; color:white; }}
+    .pill-alert {{ background:#f87171; padding:2px 6px; border-radius:6px; color:white; }}
     </style>
     """,
     unsafe_allow_html=True,
@@ -190,7 +192,7 @@ def simulate_inputs(
     }
 
 # -----------------------------
-# Analytics
+# Analytics helpers
 # -----------------------------
 @st.cache_data(show_spinner=False)
 def compute_deviation(telemetry: pd.DataFrame) -> pd.DataFrame:
@@ -231,54 +233,18 @@ def join_with_gis(df: pd.DataFrame, gis: pd.DataFrame) -> pd.DataFrame:
     if df.empty or gis.empty:
         return df
     return df.merge(gis, on="segment_id", how="left")
-
 # -----------------------------
-# OpenAI / GenAI (.env)
+# AI Technician Advisory (Azure OpenAI)
 # -----------------------------
-
-def get_openai_settings():
-    return {
-        "api_key": os.getenv("OPENAI_API_KEY", ""),
-        "org": os.getenv("OPENAI_ORG", "") or None,
-        "project": os.getenv("OPENAI_PROJECT", "") or None,
-        "base_url": os.getenv("OPENAI_BASE", "") or None,
-        "default_model": os.getenv("OPENAI_MODEL", "gpt-3.5-turbo"),
-    }
-
-
-def get_openai_client():
-    if OpenAI is None:
-        return None, "openai-sdk-missing"
-    cfg = get_openai_settings()
-    if not cfg["api_key"]:
-        return None, "no-api-key"
-    kwargs = {"api_key": cfg["api_key"]}
-    if cfg["org"]:
-        kwargs["organization"] = cfg["org"]
-    if cfg["base_url"]:
-        kwargs["base_url"] = cfg["base_url"]
-    try:
-        client = OpenAI(**kwargs)
-        return client, None
-    except Exception as e:
-        return None, str(e)
-
-
 def ai_technician_advice(
     work_orders: pd.DataFrame,
     telemetry_scored: pd.DataFrame,
     meta_df: pd.DataFrame,
     weather_df: pd.DataFrame,
     techs_df: pd.DataFrame,
-    model_name: str | None = None
 ) -> dict:
-    """Return JSON: {"work_orders": [{...}], "notes": "..."} using OpenAI."""
+    """Return JSON: {"work_orders": [{...}], "notes": "..."} using Azure OpenAI."""
     if work_orders is None or work_orders.empty:
-        return {}
-    cfg = get_openai_settings()
-    model = model_name or cfg["default_model"]
-    client, err = get_openai_client()
-    if err or client is None:
         return {}
 
     # latest per segment
@@ -292,7 +258,6 @@ def ai_technician_advice(
         "flow_lps","expected_flow_lps","pressure_dev_pct","flow_dev_pct"
     ] if c in latest.columns]].copy()
 
-    # weather snapshot
     weather_snap = {}
     if isinstance(weather_df, pd.DataFrame) and not weather_df.empty:
         w = weather_df.tail(1).iloc[0].to_dict()
@@ -316,10 +281,9 @@ def ai_technician_advice(
         "You are a UK water utility field operations advisor. "
         "Given live leak likelihoods, pipe context, weather, and technician roster, "
         "for EACH work order recommend precise on-site steps and the best available technician. "
-        "Prefer techs with relevant skills (e.g., Leak Repair, Acoustic Logger), necessary certifications "
-        "(e.g., Water Hygiene, Street Works), and reasonable proximity (base_location as a proxy). "
-        "Be concise and practical: first actions, PPE, isolation/step tests, acoustic correlation, and safety notes. "
-        "Always return STRICT JSON matching the schema described in the user message."
+        "Prefer techs with relevant skills (Leak Repair, Acoustic Logger), necessary certifications "
+        "(Water Hygiene, Street Works), and reasonable proximity (base_location as a proxy). "
+        "Return STRICT JSON matching the schema."
     )
 
     user_message = {
@@ -353,29 +317,24 @@ def ai_technician_advice(
             "weather_snapshot": weather_snap,
             "technicians": techs_small.to_dict(orient="records")
         },
-        "instructions": (
-            "Return ONLY JSON (no markdown). "
-            "Return exactly one item for EVERY work_order_id present in context.work_orders (do not skip any). "
-            "Pick the single best technician per work order. "
-            "If multiple are similar, prefer skills including 'Leak' or 'Acoustic', and certifications including 'Water Hygiene' and 'Street Works'. "
-            "If uncertain, still choose one and explain briefly in 'why_this_tech'. "
-            "Estimate 'eta_minutes' roughly using base_location heuristic."
-        )
+        "instructions": "Return ONLY JSON (no markdown). One item per work_order_id. Pick best technician."
     }
 
     try:
         resp = client.chat.completions.create(
-            model=model,
+            model=DEPLOYMENT_NAME,
             response_format={"type": "json_object"},
             messages=[
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": json.dumps(user_message)}
             ],
-            temperature=0.2
+            temperature=0.2,
+            max_tokens=1000
         )
         content = resp.choices[0].message.content
         return json.loads(content) if content else {}
-    except Exception:
+    except Exception as e:
+        st.error(f"Azure OpenAI error: {e}")
         return {}
 
 # -----------------------------
@@ -402,7 +361,9 @@ with st.sidebar:
         st.session_state["_force_refresh"] = not st.session_state.get("_force_refresh", False)
         st.experimental_rerun()
 
+# -----------------------------
 # Run simulation
+# -----------------------------
 _data = simulate_inputs(
     now_iso=now_iso,
     n_segments=int(n_segments),
@@ -444,14 +405,14 @@ TABS = [
 selected = st.tabs(TABS)
 
 # -----------------------------
-# Overview
+# Overview Tab
 # -----------------------------
 with selected[0]:
     st.markdown(
         """
         <div class=\"hero\">
           <h1>UK Water – Leak Detection</h1>
-          <p>SIMULATED 24‑hour telemetry with live leak injection, risk scoring, GIS overlay, and field triage – built for UK utilities and Ofwat KPIs.</p>
+          <p>SIMULATED 24-hour telemetry with live leak injection, risk scoring, GIS overlay, and field triage – built for UK utilities and Ofwat KPIs.</p>
         </div>
         """,
         unsafe_allow_html=True,
@@ -460,67 +421,34 @@ with selected[0]:
     st.markdown("## What each tab does")
     st.markdown("""
 **Overview**  
-- **Input:** Summary stats from the simulated data (latest telemetry + daily risk).  
-- **Logic:** Aggregate the most recent leak probabilities and risk bands.  
-- **Output:** 3 KPIs — segments loaded, suspected leaks now, high‑risk segments today.  
-- **Infers:** A quick health snapshot of the network right now.
+Quick health snapshot of the simulated water network (latest telemetry + daily risk).  
 
 **Data**  
-- **Input:** The six simulated tables — Telemetry, Pipe Metadata, Historical Leaks, Weather, Technicians, GIS.  
-- **Logic:** Basic schema and sanity checks; show previews and counts.  
-- **Output:** Expandable tables with row/column metrics and missing‑column warnings.  
-- **Infers:** Whether the data feeding the app looks complete and sensible.
+Previews of telemetry, metadata, leaks, weather, technicians, GIS.  
 
 **Telemetry Dashboard**  
-- **Input:** Minute/15‑min telemetry (pressure, flow) + expected baselines.  
-- **Logic:** 
-  - pressure_dev% = (pressure − expected_pressure) / expected_pressure  
-  - flow_dev%     = (flow − expected_flow) / expected_flow  
-  - leak_score    = flow_dev% − pressure_dev% (clipped), normalized → leak_probability ∈ [0,1]  
-- **Output:** Time‑series charts of pressure/flow, deviations, leak score & probability per segment.  
-- **Infers:** Where and when behaviour deviates from normal.
+Time-series of flow/pressure deviations and leak probability.  
 
 **Leak Detection**  
-- **Input:** Leak probability timeline per segment.  
-- **Logic:** Threshold + persistence — mark points where probability ≥ threshold, then keep only sustained streaks (≥ N points) within a time window to avoid noise.  
-- **Output:** Table of suspected leak windows with start/end time, max probability, average score, and sample count.  
-- **Infers:** Which segments deserve investigation right now.
+Leak alerts from flow-pressure anomalies.  
 
 **GIS Map**  
-- **Input:** Latest per‑segment probability + GIS coordinates.  
-- **Logic:** Join segment IDs to start/end coords; compute midpoint for plotting.  
-- **Output:** A map and a table ordered by current probability.  
-- **Infers:** Spatial clusters or hot spots at a glance.
+Spatial mapping of segments by probability.  
 
 **Zone Risk Scoring**  
-- **Input:** Pipe metadata (age/material/diameter) + historical leak counts.  
-- **Logic:** risk_index = 0.6·age_norm + 0.4·(leak_count / max_leak_count) → banded to Low/Medium/High.  
-- **Output:** Risk table and counts by band.  
-- **Infers:** Where proactive inspections should focus even without a live alert.
+Daily scoring based on pipe age, material, diameter, and leak history.  
 
 **GenAI Summary**  
-- **Input:** Latest telemetry for a segment + weather + history + metadata.  
-- **Logic:** Template‑based narrative explaining deviations, context (rainfall, past incidents), and likely cause.  
-- **Output:** Plain‑English brief with a recommended next step.  
-- **Infers:** Human‑readable story of what’s happening and why it matters.
+Natural-language summary for a chosen segment.  
 
 **Work Orders**  
-- **Input:** Latest per‑segment probabilities; technician skills.  
-- **Logic:** Threshold to create WOs; simple skill match for assignment; priority from probability (Critical/High/Medium).  
-- **Output:** WO list with id, segment, assignee, priority, status.  
-- **Infers:** What to do first and who should do it.
+Create/manage work orders from leak alerts.  
 
 **Technician Advisory**  
-- **Input:** Work orders with priorities.  
-- **Logic:** Rule‑based guidance per priority (e.g., acoustic logger & isolation checks for Critical).  
-- **Output:** Short field instructions.  
-- **Infers:** The safest, fastest first actions on site.
+Azure OpenAI-powered guidance with best tech assignment.  
 
 **Export**  
-- **Input:** Current analytics and simulated inputs.  
-- **Logic:** Serialize to CSV/ZIP.  
-- **Output:** Downloadable files for sharing or audit.  
-- **Infers:** A reproducible snapshot of today’s analysis.
+Download telemetry, risk, and WOs.
 """)
 
     st.markdown("---")
@@ -538,14 +466,13 @@ with selected[0]:
         pill = "pill-alert" if suspect_now > 0 else "pill-ok"
         st.markdown(f"<div class='big-number'>{suspect_now}</div><span class='pill {pill}'>live</span>", unsafe_allow_html=True)
     with colC:
-        st.markdown("High‑risk segments (daily)")
+        st.markdown("High-risk segments (daily)")
         st.markdown(f"<div class='big-number'>{high_risk}</div>", unsafe_allow_html=True)
 
-    note = "Auto‑refresh is ON" if auto and st_autorefresh is not None else ("Enable auto‑refresh in the sidebar for live demos" if not auto else "Install `streamlit-autorefresh` to auto‑refresh")
+    note = "Auto-refresh is ON" if st_autorefresh else "Enable auto-refresh in the sidebar for live demos"
     st.markdown(f"<div class='footer-note'>{note}</div>", unsafe_allow_html=True)
-
 # -----------------------------
-# Data
+# Data Tab
 # -----------------------------
 with selected[1]:
     st.markdown("### Data Inputs (Simulated)")
@@ -562,7 +489,7 @@ with selected[1]:
             st.caption(f"Rows: {len(df)}  |  Cols: {len(df.columns)}")
 
 # -----------------------------
-# Telemetry Dashboard
+# Telemetry Dashboard Tab
 # -----------------------------
 with selected[2]:
     st.markdown("### Telemetry Dashboard")
@@ -579,7 +506,7 @@ with selected[2]:
         st.area_chart(df_seg.set_index("timestamp")[ ["leak_score","leak_probability"] ])
 
 # -----------------------------
-# Leak Detection
+# Leak Detection Tab
 # -----------------------------
 with selected[3]:
     st.markdown("### Leak Detection (Flow–Pressure Anomalies)")
@@ -640,7 +567,7 @@ with selected[3]:
         st.caption("Low pressure + high flow sustained over time ⇒ likely leak. Adjust thresholds above.")
 
 # -----------------------------
-# GIS Map
+# GIS Map Tab
 # -----------------------------
 with selected[4]:
     st.markdown("### GIS Map – Segments & Leak Probability")
@@ -653,7 +580,7 @@ with selected[4]:
         st.dataframe(latest_geo[["segment_id","leak_probability","lat","lon"]].sort_values("leak_probability", ascending=False), use_container_width=True)
 
 # -----------------------------
-# Zone Risk Scoring
+# Zone Risk Scoring Tab
 # -----------------------------
 with selected[5]:
     st.markdown("### Daily Zone Risk Scoring")
@@ -666,9 +593,8 @@ with selected[5]:
         col1.metric("High", bands.get("High",0))
         col2.metric("Medium", bands.get("Medium",0))
         col3.metric("Low", bands.get("Low",0))
-
 # -----------------------------
-# GenAI Summary (demo narrative)
+# GenAI Summary Tab
 # -----------------------------
 with selected[6]:
     st.markdown("### GenAI Summary (demo narrative)")
@@ -689,12 +615,12 @@ with selected[6]:
             f"Segment {seg} shows a leak probability of **{latest_seg['leak_probability']:.2f}** with "
             f"pressure deviation **{latest_seg.get('pressure_dev_pct',0):.1f}%** and flow deviation **{latest_seg.get('flow_dev_pct',0):.1f}%**. "
             f"Recent rainfall **{rainfall:.1f} mm** may be influencing demand/pressure. Historical incidents on this segment: **{hist_count}**. "
-            f"Pipe material **{material}**. Recommended action: verify on‑site and run acoustic correlation if available."
+            f"Pipe material **{material}**. Recommended action: verify on-site and run acoustic correlation if available."
         )
         st.markdown(narrative)
 
 # -----------------------------
-# Work Orders
+# Work Orders Tab
 # -----------------------------
 with selected[7]:
     st.markdown("### Work Orders")
@@ -725,62 +651,14 @@ with selected[7]:
     st.dataframe(st.session_state["work_orders"], use_container_width=True)
 
 # -----------------------------
-# Technician Advisory (GenAI via .env) – FULL COVERAGE
+# Technician Advisory Tab
 # -----------------------------
 with selected[8]:
-    st.markdown("### Technician Advisory (GenAI via .env)")
-    cfg = get_openai_settings()
-    available_models = [cfg.get("default_model", "gpt-3.5-turbo"), "gpt-4o-mini", "gpt-4o"]
-    available_models = list(dict.fromkeys([m for m in available_models if m]))
-    mdl = st.selectbox("Model", available_models, index=0, help="Default comes from OPENAI_MODEL in your .env")
-
-    # Normalize whatever is in session_state into a DataFrame (handles DF / list / dict)
-    wo_df_raw = st.session_state.get("work_orders", None)
-    if isinstance(wo_df_raw, pd.DataFrame):
-        wo_df = wo_df_raw.copy()
-    elif isinstance(wo_df_raw, list):
-        wo_df = pd.DataFrame(wo_df_raw)
-    elif isinstance(wo_df_raw, dict):
-        wo_df = pd.DataFrame([wo_df_raw]) if "work_order_id" in wo_df_raw else pd.DataFrame(wo_df_raw)
+    st.markdown("### Technician Advisory (Azure OpenAI)")
+    wo_df = st.session_state.get("work_orders", pd.DataFrame())
+    if wo_df.empty:
+        st.info("No work orders available. Create one first.")
     else:
-        wo_df = pd.DataFrame()
-
-    required_cols = ["work_order_id","segment_id","priority","leak_probability","assigned_to","status"]
-    for c in required_cols:
-        if c not in wo_df.columns:
-            wo_df[c] = None
-    wo_df = wo_df[required_cols]
-    has_wo = not wo_df.empty
-    st.caption(f"Work orders found: {len(wo_df)}")
-
-    if has_wo:
-        st.dataframe(wo_df[[c for c in ["work_order_id","segment_id","priority","leak_probability","assigned_to","status"] if c in wo_df.columns]], use_container_width=True)
-
-    if not has_wo:
-                # 👉 Quick option: auto-create a few WOs from the top leak candidates
-        latest = telemetry_scored.sort_values("timestamp").groupby("segment_id").tail(1) if not telemetry_scored.empty else pd.DataFrame()
-        candidates = latest.sort_values("leak_probability", ascending=False).head(5) if not latest.empty else pd.DataFrame()
-        if not candidates.empty:
-            st.dataframe(candidates[[c for c in ["segment_id","leak_probability"] if c in candidates.columns]], use_container_width=True)
-            if st.button("Auto-create 3 work orders from top candidates", key="auto_create_wos"):
-                rows = []
-                for i, row in candidates.head(3).iterrows():
-                    rows.append({
-                        "work_order_id": f"WO-{int(time.time())}-{i}",
-                        "segment_id": row["segment_id"],
-                        "priority": "High" if row.get("leak_probability", 0) >= 0.8 else "Medium",
-                        "leak_probability": float(row.get("leak_probability", 0)),
-                        "assigned_to": None,
-                        "status": "Open",
-                    })
-                st.session_state["work_orders"] = pd.DataFrame(rows)
-                st.success("Created 3 work orders. Running advisory...")
-                st.experimental_rerun()
-        else:
-            st.caption("No candidates available yet — try lowering thresholds in Leak Detection or Refresh.")
-
-    if has_wo:
-        # Call OpenAI (may return empty for some WOs; we'll fill locally)
         with st.spinner("Getting AI advisory & best technician..."):
             ai_result = ai_technician_advice(
                 work_orders=wo_df,
@@ -788,13 +666,9 @@ with selected[8]:
                 meta_df=meta_df,
                 weather_df=weather_df,
                 techs_df=techs_df,
-                model_name=mdl
             )
 
-        # Merge AI outputs into baseline WO table
-        base_cols = [c for c in ["work_order_id","segment_id","priority","leak_probability","assigned_to","status"] if c in wo_df.columns]
-        merged = wo_df[base_cols].copy()
-
+        merged = wo_df.copy()
         ai_items = pd.DataFrame(ai_result.get("work_orders", [])) if isinstance(ai_result, dict) else pd.DataFrame()
         if not ai_items.empty and "work_order_id" in ai_items.columns:
             merged = merged.merge(
@@ -811,17 +685,7 @@ with selected[8]:
         if isinstance(techs_df, pd.DataFrame) and not techs_df.empty and "technician_id" in techs_df.columns:
             tech_name_map = dict(zip(techs_df["technician_id"], techs_df.get("name", pd.Series([None]*len(techs_df)))))
 
-        # Latest/meta lookups to tailor advice when model omits
-        try:
-            latest_map = (
-                telemetry_scored.sort_values("timestamp")
-                .groupby("segment_id").tail(1)
-                .set_index("segment_id")
-            )
-        except Exception:
-            latest_map = telemetry_scored.set_index("segment_id") if "segment_id" in telemetry_scored.columns else pd.DataFrame()
-        meta_map = meta_df.set_index("segment_id") if isinstance(meta_df, pd.DataFrame) and "segment_id" in meta_df.columns else pd.DataFrame()
-
+        # Fill missing advice locally if AI skipped
         def _local_pick_best_tech():
             if not isinstance(techs_df, pd.DataFrame) or techs_df.empty:
                 return None
@@ -840,59 +704,24 @@ with selected[8]:
 
         def _local_advice_for_row(row):
             seg = row.get("segment_id")
-            lp = None; pdev=None; fdev=None; mat=None; dia=None; age=None
-            if isinstance(latest_map, pd.DataFrame) and seg in getattr(latest_map, "index", []):
-                r = latest_map.loc[seg]
-                lp = float(r.get("leak_probability", np.nan)) if "leak_probability" in r else None
-                pdev = float(r.get("pressure_dev_pct", np.nan)) if "pressure_dev_pct" in r else None
-                fdev = float(r.get("flow_dev_pct", np.nan)) if "flow_dev_pct" in r else None
-            if isinstance(meta_map, pd.DataFrame) and seg in getattr(meta_map, "index", []):
-                m = meta_map.loc[seg]
-                mat = m.get("pipe_material", None)
-                dia = m.get("pipe_diameter_mm", None)
-                age = m.get("pipe_age_years", None)
-            priority = row.get("priority", "Medium")
-            steps = []
-            if priority == "Critical" or (lp is not None and lp >= 0.8):
-                steps.append("Isolate nearest valves; prepare clamps and repair kit")
-            else:
-                steps.append("Perform step test and acoustic sweep")
-            if (pdev is not None and pdev > 5) and (fdev is not None and fdev > 5):
-                steps.append("Confirm low-pressure/high-flow anomaly persists for ≥30 min")
-            if mat in ("AC","Ductile Iron"):
-                steps.append("Check joints/ferrules along legacy material run")
-            if isinstance(dia, (int,float)) and dia and dia >= 225:
-                steps.append("Deploy correlator or lift-and-shift loggers across diameter")
-            steps.append("PPE: water hygiene, traffic management if roadside")
-            prefix = f"Segment {seg}: "
-            metrics = []
-            if lp is not None: metrics.append(f"lp={lp:.2f}")
-            if pdev is not None: metrics.append(f"pdev={pdev:.1f}%")
-            if fdev is not None: metrics.append(f"fdev={fdev:.1f}%")
-            ctx = [
-                f"mat={mat}" if mat is not None else None,
-                f"dia={dia}" if dia is not None else None,
-                f"age={age}" if age is not None else None,
-            ]
-            ctx = ", ".join([x for x in metrics + [c for c in ctx if c] if x])
-            if ctx:
-                prefix += ctx + ". "
-            return prefix + "; ".join(steps)
+            steps = ["Perform step test and acoustic sweep"]
+            if row.get("priority") == "Critical":
+                steps.insert(0, "Isolate nearest valves; prepare clamps and repair kit")
+            return f"Segment {seg}: " + "; ".join(steps)
 
-        # Fill any missing AI outputs per WO and add technician name
         for idx, row in merged.iterrows():
             if pd.isna(row.get("advice")) or not str(row.get("advice")).strip():
                 merged.at[idx, "advice"] = _local_advice_for_row(row)
             if pd.isna(row.get("best_technician_id")) or not str(row.get("best_technician_id")).strip():
                 merged.at[idx, "best_technician_id"] = _local_pick_best_tech()
-            bid = merged.at[idx, "best_technician_id"] if "best_technician_id" in merged.columns else None
+            bid = merged.at[idx, "best_technician_id"]
             merged.at[idx, "technician_name"] = tech_name_map.get(bid, None)
             if pd.isna(row.get("eta_minutes")) or row.get("eta_minutes") is None:
                 merged.at[idx, "eta_minutes"] = 45
-
-        merged["why_this_tech"] = merged["why_this_tech"].apply(lambda x: x if isinstance(x, str) and str(x).strip() else "Selected based on leak-related skills/certs and base proximity.")
-        if "assigned_to" in merged.columns and "best_technician_id" in merged.columns:
-            merged["assigned_to"] = merged["best_technician_id"]
+        merged["why_this_tech"] = merged["why_this_tech"].apply(
+            lambda x: x if isinstance(x, str) and str(x).strip() else "Selected based on leak-related skills/certs and base proximity."
+        )
+        merged["assigned_to"] = merged["best_technician_id"]
 
         st.success("Advisory generated (full coverage) and best technician selected.")
         st.dataframe(
@@ -908,7 +737,7 @@ with selected[8]:
             st.caption(f"**AI notes:** {ai_result['notes']}")
 
 # -----------------------------
-# Export
+# Export Tab
 # -----------------------------
 with selected[9]:
     st.markdown("### Export Results")
@@ -944,3 +773,4 @@ with selected[9]:
         )
 
 st.markdown("<br><span class='footer-note'>© 2025 UK Water LLM – Demo build. Replace simulator with live SCADA, GIS, and WO systems in production.</span>", unsafe_allow_html=True)
+
