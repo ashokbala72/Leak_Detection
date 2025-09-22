@@ -321,12 +321,14 @@ def ai_technician_advice(
     }
 
     try:
+    
         resp = client.chat.completions.create(
             model=DEPLOYMENT_NAME,
             response_format={"type": "json_object"},
             messages=[
                 {"role": "system", "content": system_prompt},
-                {"role": "user", "content": json.dumps(user_message)}
+                {"role": "user", "content": json.dumps(user_message, default=str)}
+
             ],
             temperature=0.2,
             max_tokens=1000
@@ -773,4 +775,5 @@ with selected[9]:
         )
 
 st.markdown("<br><span class='footer-note'>© 2025 UK Water LLM – Demo build. Replace simulator with live SCADA, GIS, and WO systems in production.</span>", unsafe_allow_html=True)
+
 
